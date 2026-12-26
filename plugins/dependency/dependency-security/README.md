@@ -35,7 +35,7 @@ In the `dependencySecurity` block:
 
 | Task               | What it does                                                           |
 |--------------------|------------------------------------------------------------------------|
-| `scanDependencies` | Scans dependencies and writes HTML and JSON reports to `build/reports` |
+| `scanDependencies` | Scans dependencies and writes HTML and JSON reports to `build/reports/dependency-check` |
 
 ## Limits and prerequisites
 

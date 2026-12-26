@@ -56,8 +56,12 @@ One line for each repository, `<directory> <type>`, each after everything it dep
 
 ## Commands
 
-`build`, `test`, `check`, `run`, `clean`, `clean-all`, `status`, `config`, `git` and `exec`. Run the script without
-arguments for what each does, its options and examples.
+`build`, `install`, `test`, `check`, `run`, `clean`, `clean-all`, `status`, `config`, `git` and `exec`. Run the script
+without arguments for what each does, its options and examples.
+
+`install` runs `assemble publish` in the `bom`, `library` and `service` repositories: new artifacts without tests, static
+analysis and checks. Use it after a change in a library and before `run`, which publishes only the libraries that are
+not in the local repository yet.
 
 ## Repositories at the same time
 
@@ -68,7 +72,8 @@ arguments for what each does, its options and examples.
 - Every repository waits for a `bom` listed before it. A `script` waits for all Gradle repositories before it, and
   `checks` for everything before it. `clean` needs no order.
 - `WORKSPACE_JOBS` sets how many run at once. The default is half the processors, but at most one for each 6 GB of
-  memory. `WORKSPACE_JOBS=1` runs them one after another and shows the output as it comes.
+  memory. `WORKSPACE_JOBS=1` runs them one after another in the listed order and shows the output as it comes. That is
+  the default of `install`.
 - Repositories that run at the same time share the test JVMs of one: half the processors divided by `WORKSPACE_JOBS`,
   at least 1 each. One that runs alone gets all. `WORKSPACE_TEST_FORKS` or `testMaxParallelForks` in the repository's
   `gradle.properties` wins.

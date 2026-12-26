@@ -10,6 +10,9 @@ export CALLS="$WORK/calls"
 TOOLKIT="$WORK/toolkit"
 TOOL="$TOOLKIT/tools/gradle-workspace/gradle-workspace.sh"
 WS="$WORK/my workspace"
+# On Windows the file URL has the C:/... path, which Java needs
+WS_URL_PATH=$WS
+if command -v cygpath >/dev/null; then WS_URL_PATH="/$(cygpath -m "$WS")"; fi
 FAILURES=0
 OUTPUT=""
 CODE=0
@@ -37,6 +40,7 @@ check() {
 ok() { [[ $CODE -eq 0 ]]; }
 fails_with() { [[ $CODE -ne 0 && "$OUTPUT" == *"$1"* ]]; }
 prints() { [[ $CODE -eq 0 && "$OUTPUT" == *"$1"* ]]; }
+omits() { [[ $CODE -eq 0 && "$OUTPUT" != *"$1"* ]]; }
 calls_are() { [[ "$(sed -E "s/^([^ ]+ [^ ]+).*/\1/; s/^scripts .*/scripts/" "$CALLS" | paste -sd,)" == "$1" ]]; }
 shows_row() { grep -qE -- "$1" <<<"$OUTPUT"; }
 lacks() { ! grep -qF -- "$1" "$CALLS"; }
@@ -101,7 +105,7 @@ workspace_conf GROUP=org.acme.tools RUN_TASK=quarkusDev
 run build
 check "build succeeds" ok
 check "build runs in order" calls_are "toolkit build,bom build,core build,app build,scripts,checks test"
-check "the toolkit is published to the workspace" called "-PtoolkitPublishUrl=file://$WS/.repository"
+check "the toolkit is published to the workspace" called "-PtoolkitPublishUrl=file://$WS_URL_PATH/.repository"
 check "checks are given the workspace" called "-PworkspaceDir=$WS"
 check "scripts are given the local repository" called "scripts $WS/.repository"
 
@@ -147,19 +151,41 @@ check "nothing starts after a failure" lacks "app build"
 check "the output of the failure is shown" fails_with "left: './gradlew build publish' failed"
 MEET="bom core left right top app checks" WORKSPACE_JOBS=7 run clean
 check "clean needs no order" ok
+MEET="left right" run install
+check "install follows WORKSPACE_JOBS" ok
+WORKSPACE_JOBS="" FAIL_IN=left run install
+check "install fails with the first failure" fails_with "left: './gradlew assemble publish' failed"
+check "without WORKSPACE_JOBS install keeps the listed order and stops there" calls_are "toolkit publish,bom assemble,core assemble,left assemble"
 
-# Interrupted: what was started is ended too
-: >"$CALLS"
-rm -f "$WORK/calls.pid"
-(cd "$WS" && HANG_IN=left exec "$TOOL" build) >"$WORK/interrupted" 2>&1 &
-script=$!
-for _ in {1..100}; do [[ -s "$CALLS.pid" ]] && break; sleep 0.1; done
-kill -TERM "$script"
-CODE=0
-wait "$script" || CODE=$?
-OUTPUT=$(cat "$WORK/interrupted")
+# Runs the command $1 until it is in the repository $2, and sends the signal $3 then: only to the script, or with 'all'
+# as $4 to everything it runs too, as a terminal does
+interrupt() {
+  local script
+  : >"$CALLS"
+  rm -f "$CALLS.pid"
+  # a process group of its own, for 'all'
+  set -m
+  (cd "$WS" && HANG_IN=$2 exec "$TOOL" "$1") >"$WORK/interrupted" 2>&1 &
+  script=$!
+  set +m
+  for _ in {1..300}; do [[ -s "$CALLS.pid" ]] && break; sleep 0.1; done
+  kill "-$3" -- "${4:+-}$script"
+  CODE=0
+  wait "$script" || CODE=$?
+  OUTPUT=$(cat "$WORK/interrupted")
+}
+interrupt build left TERM
 check "an interrupted build fails" fails_with "Interrupted"
 check "an interrupted build leaves nothing running" gone "$(cat "$CALLS.pid")"
+interrupt check app TERM all
+check "check that is interrupted before the checks fails" fails_with "Interrupted"
+# Ctrl+C, a closed window and 'kill'
+for signal in INT HUP TERM; do
+  # what this script ignores because it was started with '&' or 'nohup', the tool ignores too
+  [[ -z "$(trap -p "$signal")" ]] || continue
+  WORKSPACE_JOBS="" interrupt install left "$signal" all
+  check "install that is interrupted by $signal fails" fails_with "Interrupted"
+done
 unset WORKSPACE_JOBS
 uses app core
 mv "$WORK/repositories.conf" "$WS/repositories.conf"
@@ -168,10 +194,18 @@ run run
 check "run uses RUN_TASK" called "app quarkusDev"
 check "run publishes missing libraries" called "core assemble publish"
 
-mkdir -p "$WS/.repository/org/acme/tools/core/1" "$WS/.repository/org/acme/tools/bom/1"
+mkdir -p "$WS/.repository/org/acme/tools/core/1" "$WS/.repository/org/acme/tools/bom/1" "$WS/.repository/dev/gradle/toolkit/settings/1"
 touch "$WS/.repository/org/acme/tools/core/1/core-1.jar" "$WS/.repository/org/acme/tools/bom/1/bom-1.pom"
+touch "$WS/.repository/dev/gradle/toolkit/settings/1/settings-1.jar"
 run run
 check "published libraries are found under GROUP" calls_are "toolkit publish,app quarkusDev"
+
+run install
+check "install builds everything again, without the checks" calls_are "toolkit publish,bom assemble,core assemble,app assemble"
+check "install only packages and publishes" test "$(grep -cxE '(bom|core|app) assemble publish' "$CALLS")" -eq 3
+check "install names the JAR of the service" prints "Executable JAR: $WS/app/build/libs/"
+WORKSPACE_ONLY=core run install
+check "install does not name the JAR of a service that is not selected" omits "Executable JAR"
 
 WORKSPACE_ONLY=core run test
 check "WORKSPACE_ONLY selects" calls_are "toolkit publish,core test"
@@ -191,6 +225,7 @@ run config unset WORKSPACE_ONLY
 
 OUTPUT=$(cd "$WS/core" && "$TOOL" config 2>&1) && CODE=0 || CODE=$?
 check "the workspace is found from a repository" prints "$WS/repositories.conf"
+check "config names the other default of install" prints "(1 for 'install')"
 OUTPUT=$(cd "$WORK" && "$TOOL" clean-all 2>&1) && CODE=0 || CODE=$?
 check "no workspace is an error" fails_with "no workspace.conf"
 OUTPUT=$(cd "$WORK" && "$TOOL" help 2>&1) && CODE=0 || CODE=$?
@@ -202,7 +237,7 @@ for unsafe in "" . .. / /tmp ../toolkit core .git .GIT .repository/x; do
   check "clean-all refuses LOCAL_REPOSITORY='$unsafe'" fails_with "LOCAL_REPOSITORY must be"
 done
 workspace_conf GROUP=org.acme.tools LOCAL_REPOSITORY=.link
-ln -s "$WS/core" "$WS/.link"
+MSYS=winsymlinks:sys ln -s "$WS/core" "$WS/.link"    # in Git Bash, ln makes a copy without that
 run clean-all
 check "clean-all refuses a symbolic link" fails_with "must not be a symbolic link"
 check "nothing was deleted" test -d "$WS/core" -a -d "$WS/.repository" -a -d "$TOOLKIT"

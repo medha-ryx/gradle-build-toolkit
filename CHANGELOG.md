@@ -61,3 +61,8 @@
   all tests.
 - `tools/gradle-workspace` runs repositories that do not need each other at the same time. `WORKSPACE_JOBS` sets how many;
   `1` runs them one after another, as before.
+- `tools/gradle-workspace` has the command `install`: it packages and publishes every repository without tests and checks,
+  one after another in the listed order unless `WORKSPACE_JOBS` is set.
+- `tools/gradle-workspace` no longer says `SUCCESS` when a command is interrupted. The exit code is then 130.
+- `tools/gradle-workspace` publishes the toolkit into the workspace on Windows too: `toolkitPublishUrl` has the `C:/...` path,
+  because Java does not know the `/c/...` paths of Git Bash.

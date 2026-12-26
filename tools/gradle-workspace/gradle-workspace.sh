@@ -166,6 +166,7 @@ them, the workspace is the nearest directory with a workspace.conf, from the cur
 
 Commands:
   build       Build and publish the Gradle Build Toolkit, then the BOM and the libraries in dependency order, then the service, then run the checks
+  install     Publish the toolkit, then package and publish the BOM, the libraries and the service in the listed order, without tests and checks
   test        Publish the toolkit, then run the tests of all repositories, then the checks
   clean       Clean the service and all libraries (not the toolkit)
   run         Publish the toolkit, the BOM and any library that is not in the local repository yet, then run the service
@@ -198,7 +199,8 @@ Settings (${SETTINGS[*]}), each an environment variable for one run, or kept wit
                          the toolkit it is in: $TOOLKIT_DIR
   WORKSPACE_GIT_URL      Where 'git clone' finds the repositories, without the name: git@github.com:<owner>
   WORKSPACE_JOBS         How many repositories run at the same time, where none needs the other. 1: one after another.
-                         Without it: half the processors, but at most one for each 6 GB of memory, here $(default_jobs).
+                         Without it: 1 for 'install'. For the others half the processors, but at most one for each 6 GB
+                         of memory, here $(default_jobs).
   WORKSPACE_TEST_FORKS   How many JVMs run the tests of a repository at the same time (passes
                          -PtestMaxParallelForks=<number> to Gradle). Without it: half the processors, here $(($(nproc) / 2 > 0 ? $(nproc) / 2 : 1)) of $(nproc).
                          Repositories that run at the same time share that number, at least 1 each.
@@ -211,8 +213,8 @@ it. The output of each is shown when it ends. After a failure nothing new starts
 'git' and 'exec' go through the repositories one after another.
 
 The toolkit comes first in every command. 'build' builds it with its tests and publishes it, unless WORKSPACE_ONLY is
-set. 'test', 'test-all', 'check' and 'run', and 'build' with WORKSPACE_ONLY, publish it again without its tests.
-'clean' and 'clean-all' publish it only if it is not in the local repository yet.
+set. 'install', 'test', 'test-all', 'check' and 'run', and 'build' with WORKSPACE_ONLY, publish it again without its
+tests. 'clean' and 'clean-all' publish it only if it is not in the local repository yet.
 
 'git' goes through every repository in repositories.conf, also those that are not built, and does not stop at a
 failure: it ends with a table of what happened in each, and fails if any failed. It does not include the toolkit.
@@ -226,6 +228,7 @@ Examples:
   $COMMAND_NAME build
   $COMMAND_NAME build --info
   $COMMAND_NAME build --fresh
+  $COMMAND_NAME install
   $COMMAND_NAME test -v
   WORKSPACE_ONLY="my-library" $COMMAND_NAME test
   $COMMAND_NAME run --args='--server.port=9090'
@@ -536,7 +539,6 @@ run_steps() {
   local -A unfinished=()
   for i in "${PLAN[@]}"; do unfinished[$i]=1; done
   [[ -n "$JOB_DIR" ]] || JOB_DIR=$(mktemp -d)
-  trap 'exit 130' INT TERM
   while true; do
     rest=()
     for i in "${waiting[@]}"; do
@@ -551,7 +553,6 @@ run_steps() {
     wait -n || true
     collect_jobs
   done
-  trap - INT TERM
   [[ ${#failures[@]} -eq 0 ]] || fail "failed: ${failures[*]}. Stopping."
 }
 
@@ -588,7 +589,7 @@ start_job() {
   set -m
   (
     set +m
-    trap - INT TERM
+    trap - INT TERM HUP
     trap 'code=$?; rm -f "$STEP_MARKER" "$STEP_LOG"; echo "$code" >"$JOB_DIR/$i.ending"; mv "$JOB_DIR/$i.ending" "$JOB_DIR/$i.code"' EXIT
     STEP_MARKER="" STEP_LOG="" JOB_ROWS="$JOB_DIR/$i.rows" JOB_FORKS=$forks
     "$step" "$i" "$@"
@@ -698,12 +699,19 @@ toolkit_published() {
   compgen -G "$LOCAL_REPOSITORY/$TOOLKIT_GROUP_PATH/settings/*/settings-*.jar" >/dev/null
 }
 
+# The file URL of the absolute path $1. Java on Windows does not know the /c/... paths of Git Bash: it needs C:/...
+file_url() {
+  local path=$1
+  if command -v cygpath >/dev/null; then path="/$(cygpath -m "$path")"; fi
+  echo "file://$path"
+}
+
 # Runs Gradle tasks in the toolkit and publishes it to the local repository, where every repository reads its plugins.
 # $@: the tasks to run before 'publish' (none: publish only, without the tests)
 toolkit() {
   [[ -d "$TOOLKIT_DIR" ]] || fail "$TOOLKIT_NAME: directory not found: $TOOLKIT_DIR"
   [[ -x "$TOOLKIT_DIR/gradlew" ]] || fail "$TOOLKIT_NAME: Gradle Wrapper script is missing or not executable: $TOOLKIT_DIR/gradlew"
-  local tasks=("$@" publish "-PtoolkitPublishUrl=file://$LOCAL_REPOSITORY")
+  local tasks=("$@" publish "-PtoolkitPublishUrl=$(file_url "$LOCAL_REPOSITORY")")
   [[ $VERBOSE -eq 1 ]] && echo "+ (cd $TOOLKIT_DIR && ./gradlew ${tasks[*]} ${GRADLE_ARGS[*]:-})"
   local reports tests failed skipped fresh note=""
   step_begin
@@ -1063,7 +1071,7 @@ config() {
   echo "This run"
   printf '  %-24s %s\n' "Java that runs Gradle" "$java"
   printf '  %-24s %s\n' "Gradle arguments" "$(value "${GRADLE_ARGS[*]:-}")"
-  printf '  %-24s %s\n' "Repositories at once" "$JOBS"
+  printf '  %-24s %s\n' "Repositories at once" "${WORKSPACE_JOBS:-$JOBS (1 for 'install')}"
   printf '  %-24s %s\n' "Verbose" "$([[ $VERBOSE -eq 1 ]] && echo yes || echo no)"
 }
 
@@ -1124,7 +1132,8 @@ main() {
     [[ "$WORKSPACE_TEST_FORKS" =~ ^[1-9][0-9]*$ ]] || fail "WORKSPACE_TEST_FORKS must be a number from 1, not '$WORKSPACE_TEST_FORKS'."
     GRADLE_ARGS+=("-PtestMaxParallelForks=$WORKSPACE_TEST_FORKS")
   fi
-  JOBS=${WORKSPACE_JOBS:-$(default_jobs)}
+  # 'install' keeps the listed order, unless the user asks for several at the same time
+  JOBS=${WORKSPACE_JOBS:-$([[ $command == install ]] && echo 1 || default_jobs)}
   [[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || fail "WORKSPACE_JOBS must be a number from 1, not '$JOBS'."
   local arg
   for arg in "$@"; do
@@ -1139,6 +1148,8 @@ main() {
   load_repositories
   load_dependencies
   trap summary EXIT
+  # Without it the table would call an interrupted run a success. HUP: the window was closed
+  trap 'exit 130' INT TERM HUP
   case $command in
     build | build-all)
       check_java
@@ -1153,6 +1164,20 @@ main() {
       echo
       echo "Build finished."
       for service in $(services); do
+        echo "Executable JAR: $ROOT/$service/build/libs/"
+      done
+      ;;
+    install)
+      check_java
+      republish_toolkit
+      # 'script' and 'checks' repositories get no tasks, so they are left out
+      each_repository "assemble publish" "assemble publish" install
+      echo
+      echo "Install finished, without tests and checks."
+      echo "Libraries: $LOCAL_REPOSITORY"
+      for service in $(services); do
+        # a service that is not selected was not built again
+        selected "$service" || continue
         echo "Executable JAR: $ROOT/$service/build/libs/"
       done
       ;;
@@ -1186,6 +1211,7 @@ main() {
       ensure_libraries
       # the service runs until it is stopped: there is no result to show after it
       SUMMARY=0
+      trap - INT TERM HUP
       banner run "$service"
       gradle "$service" "$RUN_TASK"
       ;;
